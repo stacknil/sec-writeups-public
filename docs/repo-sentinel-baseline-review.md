@@ -31,6 +31,22 @@ original ambiguity set and rejects any additional suppression. In particular,
 the separate v2 mirror path remains visible. Regenerating the baseline from
 the entire scan would also approve unrelated findings.
 
+To audit the current checkout with the independently verified positions, run
+`python -I scripts/check_sentinel_moves.py --audit`. This prints counts only.
+The ordinary `repo-sentinel baseline audit .` and the historical drift job still
+read the unmodified root baseline.
+
+The changed-file gate reads both the original baseline and the approved
+position table from the base commit. A PR that changes either file or scanner
+configuration is refused. An inconsistent table and baseline also stop the
+gate. A base predating the table keeps its original behavior.
+
+For changed files in the review, a second scan without suppressions checks the
+ten repeated content groups after the normal error gate succeeds. It reserves
+exact matches before allowing a single unambiguous move. Extra copies and
+ambiguous moves block even under the pinned 0.8.1 scanner. Future moves that
+cannot be paired uniquely require a new review.
+
 This review does not edit the root baseline or the candidate authority bundle.
 The historical audit below describes earlier snapshots.
 
