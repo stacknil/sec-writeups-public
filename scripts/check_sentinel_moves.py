@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import subprocess
@@ -87,6 +88,13 @@ def verify(original: bytes, review: dict, findings: list[dict]) -> bytes:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="Also audit the current checkout with the verified candidate.",
+    )
+    args = parser.parse_args()
     review = json.loads((ROOT / MOVES).read_bytes())
     original = _blob(BASELINE)
     rows = json.loads(original)["findings"]
@@ -129,6 +137,19 @@ def main() -> None:
         after = {r["fingerprint"] for r in audit["unmatched"]}
         if not expected <= before or before - expected != after:
             raise ValueError("unexpected change to the visible findings")
+        if args.audit:
+            current = _run(
+                ROOT,
+                "baseline",
+                "audit",
+                "--baseline",
+                str(path),
+                "--format",
+                "json",
+                ".",
+            )
+            print(json.dumps(current["summary"], sort_keys=True))
+            return
         print(
             f"Verified {len(expected)} positions in {len(paths)} files at {REVIEW[:7]}."
         )

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
@@ -11,11 +13,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+_BASELINE = ".reposentinel-baseline.json"
+_MOVES = "policy/sentinel-moves.json"
+_REVIEW_DIGEST = "f56df244a2c3aa33587daeaf689a0cb3eb6062dab8619281e24dcabad9731c49"
+_Group = tuple[str, str]
 
 PROTECTED_POLICY_FILES = frozenset(
     {
         ".reposentinel.toml",
-        ".reposentinel-baseline.json",
+        _BASELINE,
+        _MOVES,
     }
 )
 
@@ -27,6 +34,11 @@ class GatePlan:
     changed_files: tuple[str, ...]
     deleted_files: tuple[str, ...]
     trusted_baseline: bytes | None = field(repr=False)
+    reviewed_groups: frozenset[_Group] = field(default=frozenset(), repr=False)
+
+
+class InvalidReview(RuntimeError):
+    """The committed position review cannot be applied safely."""
 
 
 class ProtectedPolicyChange(RuntimeError):
@@ -90,12 +102,47 @@ def _diff_paths(
     return _decode_paths(result.stdout)
 
 
-def _read_trusted_baseline(repository: Path, base_sha: str) -> bytes | None:
-    object_name = f"{base_sha}:.reposentinel-baseline.json"
-    exists = _run_git(repository, "cat-file", "-e", object_name, check=False)
-    if exists.returncode != 0:
+def _base_blob(repository: Path, base_sha: str, path: str) -> bytes | None:
+    record = _run_git(
+        repository, "ls-tree", "-z", base_sha, "--", f":(literal){path}"
+    ).stdout
+    if not record:
         return None
-    return _run_git(repository, "show", object_name).stdout
+    metadata, _, name = record.partition(b"\t")
+    mode, kind, oid = metadata.split()
+    if mode != b"100644" or kind != b"blob" or name != path.encode() + b"\0":
+        raise InvalidReview("expected one regular policy file")
+    return _run_git(repository, "cat-file", "blob", oid.decode("ascii")).stdout
+
+
+def _base_policy(
+    repository: Path, base_sha: str
+) -> tuple[bytes | None, frozenset[_Group]]:
+    original = _base_blob(repository, base_sha, _BASELINE)
+    record = _base_blob(repository, base_sha, _MOVES)
+    if record is None:
+        return original, frozenset()  # Historical base, no migration.
+    if hashlib.sha256(record).hexdigest() != _REVIEW_DIGEST:
+        raise InvalidReview("unrecognized position review")
+    review = json.loads(record)
+    if (
+        original is None
+        or hashlib.sha256(original).hexdigest() != review["baseline_sha256"]
+    ):
+        raise InvalidReview("position review does not match the base baseline")
+
+    # Both inputs are bound to the reviewed bytes. Never derive a destination
+    # from the PR, its checkout, or the order in which candidates were found.
+    data = json.loads(original)
+    groups = set()
+    for index, before, after, fingerprint in review["moves"]:
+        row = data["findings"][index]
+        if row["line"] != before or row["evidence"]["line"] != before:
+            raise InvalidReview("inconsistent source position")
+        row["line"] = row["evidence"]["line"] = after
+        row["fingerprint"] = fingerprint
+        groups.add((row["path"], row["evidence"]["token_sha256"]))
+    return json.dumps(data, indent=2).encode() + b"\n", frozenset(groups)
 
 
 def build_gate_plan(
@@ -137,13 +184,77 @@ def build_gate_plan_from_graph(
 
     changed_files = _diff_paths(repository, base_sha, head_sha, "ACMRT")
     deleted_files = _diff_paths(repository, base_sha, head_sha, "D")
+    baseline, groups = (
+        _base_policy(repository, base_sha) if changed_files else (None, frozenset())
+    )
     return GatePlan(
         changed_files=changed_files,
         deleted_files=deleted_files,
-        trusted_baseline=(
-            _read_trusted_baseline(repository, base_sha) if changed_files else None
-        ),
+        trusted_baseline=baseline,
+        reviewed_groups=groups,
     )
+
+
+def _needs_review(approved: set[str], observed: set[str]) -> bool:
+    # Exact occurrences consume their own approval first. Only a single
+    # remaining source and destination can justify a unique relocation.
+    extra = observed - approved
+    return bool(extra) and (len(extra) != 1 or len(approved - observed) != 1)
+
+
+def _group_hits(findings: list[dict], watched: set[_Group]) -> dict[_Group, set[str]]:
+    if not isinstance(findings, list):
+        raise InvalidReview("expected a list of findings")
+    groups: dict[_Group, set[str]] = {key: set() for key in watched}
+    for row in findings:
+        if row["rule_id"] == "secret.high_entropy":
+            key = (row["path"], row["evidence"]["token_sha256"])
+            if key in groups:
+                fingerprint = row["fingerprint"]
+                if not isinstance(fingerprint, str) or fingerprint in groups[key]:
+                    raise InvalidReview("invalid or repeated fingerprint")
+                groups[key].add(fingerprint)
+    return groups
+
+
+def _check_copies(plan: GatePlan, repository: Path, cwd: Path) -> int:
+    """Older scanners can suppress more copies than the baseline reviewed."""
+    watched = {key for key in plan.reviewed_groups if key[0] in plan.changed_files}
+    if not watched:
+        return 0
+    if plan.trusted_baseline is None:
+        raise InvalidReview("missing reviewed baseline")
+    paths = sorted({key[0] for key in watched})
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            "-I",
+            "-m",
+            "repo_sentinel",
+            "scan",
+            "--no-default-baseline",
+            "--changed-files",
+            "--format",
+            "json",
+            str(repository),
+            "--",
+            *paths,
+        ],
+        cwd=cwd,
+    )
+    try:
+        report = json.loads(output)
+        if "coverage" in report:
+            raise InvalidReview("incomplete scan of reviewed paths")
+        approved = _group_hits(json.loads(plan.trusted_baseline)["findings"], watched)
+        current = _group_hits(report["findings"], watched)
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        raise InvalidReview("invalid input to the reviewed copy check") from error
+    if not all(approved.values()):
+        raise InvalidReview("missing reviewed group")
+    if any(_needs_review(approved[k], current[k]) for k in watched):
+        return 1
+    return 0
 
 
 def _run_repo_sentinel(
@@ -185,7 +296,13 @@ def _run_repo_sentinel(
             cwd=execution_directory or repository,
             check=False,
         )
-    return result.returncode
+    if result.returncode:
+        return result.returncode
+    status = _check_copies(plan, repository, execution_directory or repository)
+    if status:
+        with report_path.open("a", encoding="utf-8") as report:
+            report.write("\nAdditional or ambiguous copies require review.\n")
+    return status
 
 
 def _prepare_report(repository: Path, report_path: Path) -> Path:
@@ -253,6 +370,8 @@ def run_gate_plan(
         print("No baseline at BASE_SHA; PR-head default baseline is disabled.")
     else:
         print("Using .reposentinel-baseline.json from BASE_SHA.")
+        if plan.reviewed_groups:
+            print("Using reviewed positions from BASE_SHA.")
 
     status = scanner_runner(plan, repository, report_path)
     if report_path.is_file():
@@ -303,7 +422,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
-    except (CheckoutMismatch, UnsafeReportPath) as error:
+    except (CheckoutMismatch, UnsafeReportPath, InvalidReview) as error:
         print(f"Repo Sentinel gate refused unsafe inputs: {error}", file=sys.stderr)
         return 2
     except (OSError, subprocess.CalledProcessError, UnicodeError) as error:

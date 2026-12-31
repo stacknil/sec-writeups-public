@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import subprocess
 import sys
 import unittest
@@ -9,12 +10,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import repo_sentinel_gate  # noqa: E402
-
 
 BASELINE_BYTES = b'{"schema_version":1,"findings":[]}\n'
 PROTECTED_POLICY_FILES = (".reposentinel.toml", ".reposentinel-baseline.json")
@@ -67,6 +66,131 @@ class RepoSentinelGatePlanTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         repository = Path(temporary.name)
         return repository, initialize_repository(repository, with_baseline=with_baseline)
+
+    def reviewed_repository(self):
+        repo, _ = self.repository()
+        (repo / "policy").mkdir()
+        for path in (".reposentinel-baseline.json", "policy/sentinel-moves.json"):
+            (repo / path).write_bytes((ROOT / path).read_bytes())
+        (repo / ".gitattributes").write_text(
+            ".reposentinel-baseline.json -text\npolicy/sentinel-moves.json text eol=lf\n",
+            encoding="utf-8",
+        )
+        return repo, commit(repo, "test: record review")
+
+    def test_positions_come_only_from_base_objects(self):
+        repo, base = self.reviewed_repository()
+        (repo / "README.md").write_text("edited\n", encoding="utf-8")
+        head = commit(repo, "test: change README")
+        for name in ("policy/sentinel-moves.json", ".reposentinel-baseline.json"):
+            (repo / name).write_bytes(b"untrusted\n")
+        plan = repo_sentinel_gate.build_gate_plan(repo, base, head)
+        original = json.loads((ROOT / ".reposentinel-baseline.json").read_bytes())
+        moves = json.loads((ROOT / "policy/sentinel-moves.json").read_bytes())["moves"]
+        effective = json.loads(plan.trusted_baseline)
+        self.assertEqual(len(moves), 28)
+        for index, before, after, target in moves:
+            actual = effective["findings"][index]
+            self.assertEqual(actual["fingerprint"], target)
+            self.assertEqual(
+                (actual["line"], actual["evidence"]["line"]), (after, after)
+            )
+            actual["line"] = actual["evidence"]["line"] = before
+            actual["fingerprint"] = original["findings"][index]["fingerprint"]
+        self.assertEqual(original, effective)
+        self.assertEqual(len(plan.reviewed_groups), 10)
+
+    def test_positions_cannot_be_introduced_replaced_or_removed_by_head(self):
+        for mode in ("add", "modify", "delete", "rename"):
+            with self.subTest(mode=mode):
+                if mode == "add":
+                    repo, base = self.repository()
+                    (repo / "policy").mkdir()
+                else:
+                    repo, base = self.reviewed_repository()
+                record = repo / "policy/sentinel-moves.json"
+                if mode == "delete":
+                    record.unlink()
+                elif mode == "rename":
+                    record.rename(repo / "elsewhere.json")
+                else:
+                    record.write_bytes(b"{}\n")
+                head = commit(repo, "test: policy change")
+                with self.assertRaises(repo_sentinel_gate.ProtectedPolicyChange):
+                    repo_sentinel_gate.build_gate_plan(repo, base, head)
+
+    def test_broken_review_or_source_never_falls_back_to_raw_policy(self):
+        for name in ("policy/sentinel-moves.json", ".reposentinel-baseline.json"):
+            for action in ("substitute", "drop"):
+                if name.startswith("policy/") and action == "drop":
+                    continue  # A historical base may predate the review.
+                with self.subTest(name=name, action=action):
+                    repo, _ = self.reviewed_repository()
+                    if action == "drop":
+                        (repo / name).unlink()
+                    else:
+                        (repo / name).write_bytes(b"{}\n")
+                    base = commit(repo, "test: inconsistent review")
+                    (repo / "README.md").write_bytes(b"change\n")
+                    head = commit(repo, "test: ordinary edit")
+                    with self.assertRaises(repo_sentinel_gate.InvalidReview):
+                        repo_sentinel_gate.build_gate_plan(repo, base, head)
+
+    def test_copy_guard_reserves_exact_matches_before_unique_moves(self):
+        approved = {"a", "b", "c"}
+        for current in ({"a", "b", "c"}, {"a", "b"}, {"a", "b", "d"}, set()):
+            self.assertFalse(repo_sentinel_gate._needs_review(approved, current))
+        for current in ({"a", "b", "c", "d"}, {"a", "d", "e"}, {"d"}, {"a", "d"}):
+            self.assertTrue(repo_sentinel_gate._needs_review(approved, current))
+
+    def test_legacy_success_cannot_hide_an_extra_copy(self):
+        repo, base = self.reviewed_repository()
+        (repo / "README.md").write_bytes(b"edited\n")
+        head = commit(repo, "test: change README")
+        plan = repo_sentinel_gate.build_gate_plan(repo, base, head)
+        rows = json.loads(plan.trusted_baseline)["findings"]
+        selected = [
+            row
+            for row in rows
+            if row["path"] == "README.md"
+            and (row["path"], row["evidence"]["token_sha256"]) in plan.reviewed_groups
+        ]
+        self.assertEqual(len(selected), 10)
+        extra = dict(selected[0], line=500, fingerprint="0" * 64)
+        response = json.dumps({"findings": selected + [extra]}).encode()
+        report = repo / "report.txt"
+        with (
+            patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
+            ),
+            patch.object(subprocess, "check_output", return_value=response) as scan,
+        ):
+            status = repo_sentinel_gate._run_repo_sentinel(plan, repo, report)
+        self.assertEqual(status, 1)
+        self.assertIn("copies require review", report.read_text(encoding="utf-8"))
+        command = scan.call_args.args[0]
+        self.assertEqual(command[:4], [sys.executable, "-I", "-m", "repo_sentinel"])
+        self.assertIn("--no-default-baseline", command)
+        self.assertIn("--changed-files", command)
+        self.assertEqual(command[command.index("--") + 1 :], ["README.md"])
+
+    def test_unusable_copy_evidence_refuses(self):
+        repo, base = self.reviewed_repository()
+        (repo / "README.md").write_bytes(b"edited\n")
+        head = commit(repo, "test: change README")
+        plan = repo_sentinel_gate.build_gate_plan(repo, base, head)
+        for result in (
+            b"{}",
+            b"invalid",
+            b'{"findings":{}}',
+            b'{"findings":[],"coverage":{"skipped_files":[{}]}}',
+        ):
+            with (
+                self.subTest(result=result),
+                patch.object(subprocess, "check_output", return_value=result),
+            ):
+                with self.assertRaises(repo_sentinel_gate.InvalidReview):
+                    repo_sentinel_gate._check_copies(plan, repo, repo)
 
     def test_plan_uses_base_baseline_and_deterministic_changed_paths(self) -> None:
         repository, base_sha = self.repository()
