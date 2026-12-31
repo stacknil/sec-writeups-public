@@ -1094,8 +1094,9 @@ class ScannerRunnerTests(unittest.TestCase):
         control = self.directory("scanner-real-control-")
         target = self.directory("scanner-real-target-")
         report_root = self.directory("scanner-real-report-")
-        marker = target / "target-python-executed"
-        marker_code = f'import pathlib; pathlib.Path(r"{marker}").touch()\n'
+        # A random absolute path can itself trigger the entropy detector.
+        # The isolated scanner runs in control. Check the target as well.
+        marker_code = 'import pathlib; pathlib.Path("executed").touch()\n'
         for name in (
             "repo_sentinel.py",
             "sitecustomize.py",
@@ -1124,9 +1125,16 @@ class ScannerRunnerTests(unittest.TestCase):
 
         self.assertEqual(execution.returncode, 0)
         self.assertEqual(execution.scanner_version, "0.8.1")
-        self.assertFalse(marker.exists())
+        self.assertFalse((control / "executed").exists())
+        self.assertFalse((target / "executed").exists())
         report = json.loads(invocation.report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["findings"], [])
+
+        # Positive control in a separate process with the same working directory.
+        subprocess.run(
+            [sys.executable, "-I", "-c", marker_code], cwd=control, check=True
+        )
+        self.assertTrue((control / "executed").is_file())
 
 
 def run_git(repository: Path, *arguments: str) -> str:

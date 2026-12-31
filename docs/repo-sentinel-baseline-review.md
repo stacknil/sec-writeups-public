@@ -9,6 +9,31 @@ pins the reviewed `repo-sentinel-lite v0.8.1` release.
 The review keeps raw token values out of repository history, issues, and
 reviewer-facing output.
 
+## Reviewing the 0.8.2 to 0.9.0.dev0 upgrade
+
+Run this check in a full clone with the scanner installed in the selected
+Python environment. It reads four files from Git at `6ccf2cc` and writes only
+to a temporary directory.
+
+```bash
+python -I scripts/check_sentinel_moves.py
+```
+
+[The reviewed positions](../policy/sentinel-moves.json) identify each original
+row by zero-based index in the frozen 436-row baseline, followed by its old
+line, reviewed line and new fingerprint. The 28 rows cover ten README links,
+two bundle paths in the design notes, twelve worker identifiers and four
+bundle helper calls. The exact match at worker line 327 stays reserved.
+
+The verifier checks each destination against an independent scan, including
+the full content digest, rule, version, severity and path. It requires the
+original ambiguity set and rejects any additional suppression. In particular,
+the separate v2 mirror path remains visible. Regenerating the baseline from
+the entire scan would also approve unrelated findings.
+
+This review does not edit the root baseline or the candidate authority bundle.
+The historical audit below describes earlier snapshots.
+
 ## Audit Scope
 
 The pre-integration consumer snapshot is `sec-writeups-public` `main` at
